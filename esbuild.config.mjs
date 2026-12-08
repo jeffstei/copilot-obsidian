@@ -34,6 +34,7 @@ const context = await esbuild.context({
     ...builtins.map((m) => `node:${m}`),
   ],
   platform: "neutral",
+  conditions: ["node"],
   mainFields: ["browser", "module", "main"],
   format: "cjs",
   target: "es2018",

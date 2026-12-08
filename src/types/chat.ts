@@ -1,4 +1,7 @@
+import type { PermissionRequestResult } from "@github/copilot-sdk";
 import type { MCPServerEntry } from "./settings";
+
+export type { PermissionRequestResult } from "@github/copilot-sdk";
 
 export interface ChatMessage {
   id: string;
@@ -54,14 +57,3 @@ export interface PendingPermission {
   details: Record<string, unknown>;
   resolve: (result: PermissionRequestResult) => void;
 }
-
-/**
- * SDK-compatible permission result union.
- * Must stay in sync with @github/copilot-sdk PermissionRequestResult.
- */
-export type PermissionRequestResult =
-  | { kind: "approved" }
-  | { kind: "denied-by-rules"; rules: unknown[] }
-  | { kind: "denied-no-approval-rule-and-could-not-request-from-user" }
-  | { kind: "denied-interactively-by-user"; feedback?: string }
-  | { kind: "denied-by-content-exclusion-policy"; path: string; message: string };

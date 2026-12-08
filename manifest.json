@@ -1,11 +1,11 @@
 {
 	"id": "github-copilot-chat",
 	"name": "GitHub Copilot",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"minAppVersion": "1.5.12",
 	"description": "GitHub Copilot integration — chat, agent mode, slash commands, custom agents, and MCP support via the official Copilot SDK",
 	"author": "cheeragpatel",
 	"authorUrl": "https://github.com/cheeragpatel",
-	"helpUrl": "https://github.com/cheeragpatel/copilot-obsidian#readme",
+	"helpUrl": "https://github.com/jeffstei/copilot-obsidian#readme",
 	"isDesktopOnly": true
 }

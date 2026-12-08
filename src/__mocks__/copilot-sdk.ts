@@ -11,7 +11,7 @@ export const mockSession = {
   send: vi.fn().mockResolvedValue(undefined),
   sendAndWait: vi.fn().mockResolvedValue({ data: { content: "test response" } }),
   abort: vi.fn().mockResolvedValue(undefined),
-  destroy: vi.fn().mockResolvedValue(undefined),
+  disconnect: vi.fn().mockResolvedValue(undefined),
   getMessages: vi.fn().mockResolvedValue([]),
 };
 
@@ -33,7 +33,9 @@ export const mockClient = {
 };
 
 export class CopilotClient {
+  static options: unknown;
   constructor(options?: any) {
+    CopilotClient.options = options;
     Object.assign(this, mockClient);
   }
   start = mockClient.start;
@@ -47,6 +49,10 @@ export class CopilotClient {
   ping = mockClient.ping;
   listModels = mockClient.listModels;
 }
+
+export const RuntimeConnection = {
+  forSpawnedStdio: (options: { path: string }) => ({ kind: "spawned-stdio", ...options }),
+};
 
 export function defineTool(name: string, config: any) {
   return { name, ...config };

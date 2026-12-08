@@ -1,6 +1,15 @@
 import * as os from "os";
 import * as path from "path";
-import { CopilotClient, defineTool, SessionEvent } from "@github/copilot-sdk";
+import {
+  CopilotClient,
+  RuntimeConnection,
+  defineTool,
+  type CopilotSession,
+  type CreateSessionOptions,
+  type MessageOptions,
+  type PermissionHandler,
+  type SessionEvent,
+} from "@github/copilot-sdk";
 import type { App } from "obsidian";
 import { ChatMode, DEFAULT_MODEL, toCliAgentMode } from "../types/constants";
 import type { PluginSettings, MCPServerEntry, CustomAgentEntry } from "../types/settings";
@@ -36,7 +45,7 @@ const hasOwn = (obj: object, key: string): boolean =>
 
 export class CopilotService {
   private client: CopilotClient | null = null;
-  private session: any = null;
+  private session: CopilotSession | null = null;
   private settings: PluginSettings;
   private app: App;
   private logger: Logger;
@@ -138,12 +147,27 @@ export class CopilotService {
       this.ensurePath();
 
       const client = new CopilotClient({
-        cliPath,
-        logLevel: this.settings.logLevel === "warn" ? "warning" : this.settings.logLevel,
+        mode: "coding-agent",
+        runtime: RuntimeConnection.forSpawnedStdio({ path: cliPath }),
+        observability: {
+          logLevel: this.settings.logLevel === "warn" ? "warning" : this.settings.logLevel,
+        },
       });
       // Only commit the client to instance state once start() succeeds, so a
       // failed initialize doesn't leave a half-constructed client around.
-      await client.start();
+      try {
+        await client.start();
+      } catch (error) {
+        try {
+          const cleanupErrors = await client.stop();
+          if (cleanupErrors?.length) {
+            this.logger.warn("Failed to clean up client after startup failure:", cleanupErrors);
+          }
+        } catch (cleanupError) {
+          this.logger.warn("Failed to stop client after startup failure:", cleanupError);
+        }
+        throw error;
+      }
       this.client = client;
 
       this.attachClientHealthListener();
@@ -191,15 +215,15 @@ export class CopilotService {
    * concurrent createSession()/resumeSession() calls cannot interleave the
    * destroy of the previous session with the construction of the next.
    */
-  private replaceSession(factory: () => Promise<any>): Promise<void> {
+  private replaceSession(factory: () => Promise<CopilotSession>): Promise<void> {
     const next = this.sessionLock.then(async () => {
       if (this.session) {
         this.unsubscribeSession?.();
         this.unsubscribeSession = undefined;
         try {
-          await this.session.destroy();
-        } catch {
-          // Ignore session cleanup errors
+          await this.session.disconnect();
+        } catch (error) {
+          this.logger.warn("Failed to disconnect previous session:", error);
         }
         this.session = null;
       }
@@ -282,51 +306,44 @@ export class CopilotService {
       });
     }
 
-    const sessionConfig: any = {
+    const sessionConfig: CreateSessionOptions = {
       model,
-      streaming: this.settings.streaming,
-      onPermissionRequest: (request: any) =>
-        promptPermission(this.app, request, this.settings, (req, resolve) => {
-          useChatStore.getState().setPendingPermission({
-            id: generateId(),
-            kind: req.kind || "tool_call",
-            details: req,
-            resolve,
-          });
-        }),
+      enableConfigDiscovery: this.settings.inheritConfig,
+      events: { streaming: this.settings.streaming },
+      permissions: { onRequest: this.handlePermissionRequest },
     };
 
     if (mode === ChatMode.Agent && options.tools) {
-      sessionConfig.tools = options.tools;
+      sessionConfig.tools = { definitions: options.tools };
     }
 
     if (Object.keys(mcpServers).length > 0) {
-      sessionConfig.mcpServers = mcpServers;
+      sessionConfig.mcp = { servers: mcpServers };
     }
 
     if (mergedAgents.length > 0) {
-      sessionConfig.customAgents = mergedAgents;
+      sessionConfig.agents = { definitions: mergedAgents };
     }
 
     const skillDirectories = hasOwn(options, "skillDirectories")
       ? (options.skillDirectories ?? [])
       : allSkillDirs;
     if (skillDirectories.length > 0) {
-      sessionConfig.skillDirectories = skillDirectories;
+      sessionConfig.skills = { directories: skillDirectories };
     }
 
     const disabledSkills = hasOwn(options, "disabledSkills")
       ? (options.disabledSkills ?? [])
       : this.settings.disabledSkills;
     if (disabledSkills.length > 0) {
-      sessionConfig.disabledSkills = disabledSkills;
+      sessionConfig.skills = { ...sessionConfig.skills, disabledSkills };
     }
 
     const excludedTools = hasOwn(options, "excludedTools")
       ? (options.excludedTools ?? [])
       : this.settings.excludedTools;
     if (excludedTools.length > 0) {
-      sessionConfig.excludedTools = excludedTools;
+      sessionConfig.tools = { ...sessionConfig.tools, excludedTools };
     }
 
     const systemMsg = hasOwn(options, "systemMessage")
@@ -386,7 +403,7 @@ export class CopilotService {
       throw new Error("No active session. Call createSession() first.");
     }
 
-    const messageOptions: any = { prompt };
+    const messageOptions: MessageOptions = { prompt };
 
     if (attachments && attachments.length > 0) {
       messageOptions.attachments = attachments.map((a) => ({
@@ -455,16 +472,10 @@ export class CopilotService {
         throw new Error("CopilotClient not initialized.");
       }
       return this.client.resumeSession(sessionId, {
-        tools: tools || [],
-        onPermissionRequest: (request: any) =>
-          promptPermission(this.app, request, this.settings, (req, resolve) => {
-            useChatStore.getState().setPendingPermission({
-              id: generateId(),
-              kind: req.kind || "tool_call",
-              details: req,
-              resolve,
-            });
-          }),
+        tools: { definitions: tools || [] },
+        enableConfigDiscovery: this.settings.inheritConfig,
+        events: { streaming: this.settings.streaming },
+        permissions: { onRequest: this.handlePermissionRequest },
       });
     });
 
@@ -472,6 +483,16 @@ export class CopilotService {
     // does not necessarily restore the previous mode for resumed sessions.
     await this.applyCliAgentMode(this.currentMode, this.currentAutopilotPermissions);
   }
+
+  private handlePermissionRequest: PermissionHandler = (request) =>
+    promptPermission(this.app, { ...request }, this.settings, (req, resolve) => {
+      useChatStore.getState().setPendingPermission({
+        id: generateId(),
+        kind: req.kind || "tool_call",
+        details: req,
+        resolve,
+      });
+    });
 
   /**
    * Push the UI mode down to the CLI agent mode (interactive | autopilot).
@@ -486,11 +507,12 @@ export class CopilotService {
     // when autopilot permissions are enabled.
     setAutopilot(cliMode === "autopilot");
 
-    const setter = this.session?.rpc?.mode?.set;
+    const modeApi = this.session?.rpc?.mode;
+    const setter = modeApi?.set;
     if (typeof setter !== "function") return;
 
     try {
-      await setter.call(this.session.rpc.mode, { mode: cliMode });
+      await setter.call(modeApi, { mode: cliMode });
     } catch (error) {
       this.logger.warn("Failed to set CLI agent mode:", {
         message: (error as Error)?.message || String(error),
@@ -512,15 +534,21 @@ export class CopilotService {
     if (!this.client) return [];
     try {
       const models = await this.client.listModels();
-      return models.map((m: any) => ({ id: m.id, name: m.name || m.id }));
+      return models.map((m) => ({ id: m.id, name: m.name || m.id }));
     } catch {
       return [];
     }
   }
 
-  isConnected(): boolean {
+  async isConnected(): Promise<boolean> {
     if (!this.client) return false;
-    return this.client.getState() === "connected";
+    try {
+      await this.client.ping();
+      return true;
+    } catch (error) {
+      this.logger.debug("CLI connection check failed:", error);
+      return false;
+    }
   }
 
   updateSettings(settings: PluginSettings): void {
@@ -635,20 +663,23 @@ export class CopilotService {
 
     try {
       if (this.session) {
-        await this.session.destroy();
-        this.session = null;
+        await this.session.disconnect();
       }
-    } catch {
-      // Ignore session cleanup errors
+    } catch (error) {
+      this.logger.warn("Failed to disconnect session:", error);
+    } finally {
+      this.session = null;
     }
 
     try {
       if (this.client) {
-        await this.client.stop();
-        this.client = null;
+        const errors = await this.client.stop();
+        if (errors?.length) this.logger.warn("CLI shutdown reported errors:", errors);
       }
-    } catch {
-      // Ignore client cleanup errors
+    } catch (error) {
+      this.logger.warn("Failed to stop client:", error);
+    } finally {
+      this.client = null;
     }
 
     this.eventListeners.clear();

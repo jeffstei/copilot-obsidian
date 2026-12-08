@@ -4,6 +4,52 @@ An Obsidian.md plugin that brings GitHub Copilot into your vault. Chat with Copi
 
 Built on the official [`@github/copilot-sdk`](https://github.com/github/copilot-sdk).
 
+## Fork compatibility build
+
+This fork updates the plugin for **SDK protocol 4**, without updating or replacing
+your installed Copilot CLI or SDK. Build from this fork's source using Option 5
+below; upstream release 1.0.0 does not contain this fix. No release of this fork
+is implied by these instructions.
+
+The plugin pins the official **`@microsoft/copilot-sdk` 2.0.4** package under the
+existing `@github/copilot-sdk` import name using an npm alias. The registry still
+publishes `@github/copilot-sdk` 1.0.34 with protocol 3; changing only to that
+package's `latest` tag does not resolve a protocol-4 mismatch.
+
+The updated integration explicitly spawns your configured CLI over stdio, rather
+than using the SDK's default in-process native runtime. Only `main.js`,
+`manifest.json`, and `styles.css` are deployed; no SDK runtime binaries or
+`node_modules` need to be copied into the vault.
+
+Verified combination: plugin-local SDK **2.0.4**, existing CLI **1.0.123-0**,
+protocol **4**. SDK execution requires Node **20.19+ on Node 20**, or **22.12+**;
+Obsidian's embedded Node runtime must also satisfy that requirement. The smoke
+check verifies the CJS bundle loads without external third-party modules, model
+discovery, synthetic tool execution, streaming, and session resume. It does not
+replace testing the sidebar in Obsidian.
+
+```bash
+npm run build
+npm test
+npm run test:sdk -- /absolute/path/to/your/existing/copilot
+```
+
+The live SDK smoke check uses your existing authentication and makes a small
+model request (which may consume credits). It uses only a synthetic in-memory
+fixture in a temporary directory, disables config discovery, skills, plugins,
+and built-in MCP servers, denies every tool except its synthetic probe, and
+cleans up its own session. Set `COPILOT_SMOKE_MODEL` to an available model ID if
+the default `claude-sonnet-4.6` is unavailable.
+
+Before upgrading an existing vault installation, disable the plugin and back up
+its complete `github-copilot-chat` plugin folder to a separate recoverable
+location. Replace only the three release artifacts, **not `data.json`**. Keep the
+plugin ID unchanged so settings and conversation history remain associated with
+it. Re-enable the plugin or restart Obsidian, open Copilot Chat, and confirm a
+synthetic conversation works. To roll back, disable the plugin and restore the
+three backed-up artifacts, leaving current settings untouched. Avoid upstream
+BRAT auto-updates overwriting this compatibility build.
+
 ## Features
 
 - **Ask mode** — Chat with Copilot about your notes, get writing help, brainstorm ideas
@@ -65,7 +111,7 @@ curl -fsSL https://raw.githubusercontent.com/cheeragpatel/copilot-obsidian/main/
 For developers who want to modify the plugin:
 
 ```bash
-git clone https://github.com/cheeragpatel/copilot-obsidian.git
+git clone https://github.com/jeffstei/copilot-obsidian.git
 cd copilot-obsidian
 npm install
 npm run build
@@ -90,7 +136,9 @@ You need an active [GitHub Copilot](https://github.com/features/copilot) subscri
 
 ### 2. GitHub Copilot CLI
 
-Install the Copilot CLI using npm (requires [Node.js](https://nodejs.org/) v18+):
+Use your existing authenticated Copilot CLI; this plugin update does not require
+changing it. For a new installation only, install the Copilot CLI using npm
+(requires [Node.js](https://nodejs.org/) 20.19+ on Node 20, or 22.12+):
 
 ```bash
 npm install -g @github/copilot

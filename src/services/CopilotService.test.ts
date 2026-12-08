@@ -4,6 +4,8 @@ import { createMockApp } from "../__mocks__/obsidian";
 import { CopilotService } from "./CopilotService";
 import { ChatMode, DEFAULT_MODEL } from "../types/constants";
 import { DEFAULT_SETTINGS, type PluginSettings } from "../types/settings";
+import { useChatStore } from "../store/chatStore";
+import { setAutopilot } from "../views/PermissionModal";
 
 const { mockDiscover } = vi.hoisted(() => ({
   mockDiscover: vi.fn(),
@@ -56,7 +58,7 @@ const createSessionMock = (overrides: Partial<typeof mockSession> = {}) => ({
   send: vi.fn().mockResolvedValue(undefined),
   sendAndWait: vi.fn().mockResolvedValue({ data: { content: "test response" } }),
   abort: vi.fn().mockResolvedValue(undefined),
-  destroy: vi.fn().mockResolvedValue(undefined),
+  disconnect: vi.fn().mockResolvedValue(undefined),
   getMessages: vi.fn().mockResolvedValue([]),
   ...overrides,
 });
@@ -64,6 +66,7 @@ const createSessionMock = (overrides: Partial<typeof mockSession> = {}) => ({
 describe("CopilotService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    setAutopilot(false);
 
     mockDiscover.mockReset();
     mockDiscover.mockResolvedValue({
@@ -86,7 +89,8 @@ describe("CopilotService", () => {
     mockSession.send.mockResolvedValue(undefined);
     mockSession.sendAndWait.mockResolvedValue({ data: { content: "test response" } });
     mockSession.abort.mockResolvedValue(undefined);
-    mockSession.destroy.mockResolvedValue(undefined);
+    mockSession.disconnect.mockResolvedValue(undefined);
+    mockClient.ping.mockResolvedValue({ timestamp: Date.now() });
     mockSession.getMessages.mockResolvedValue([]);
     mockSession.rpc.tools.list.mockResolvedValue({ tools: [] });
 
@@ -104,7 +108,12 @@ describe("CopilotService", () => {
 
     expect((service as any).client).toBeInstanceOf(CopilotClient);
     expect(mockClient.start).toHaveBeenCalledTimes(1);
-    expect(service.isConnected()).toBe(true);
+    expect(await service.isConnected()).toBe(true);
+    expect(CopilotClient.options).toEqual({
+      mode: "coding-agent",
+      runtime: { kind: "spawned-stdio", path: "custom-cli" },
+      observability: { logLevel: "warning" },
+    });
   });
 
   it("initialize() failure throws when client.start() rejects", async () => {
@@ -114,6 +123,8 @@ describe("CopilotService", () => {
 
     await expect(service.initialize()).rejects.toThrow(error);
     expect(mockClient.start).toHaveBeenCalledTimes(1);
+    expect(mockClient.stop).toHaveBeenCalledTimes(1);
+    expect(await service.isConnected()).toBe(false);
   });
 
   it("createSession() in Ask mode creates a session without tools", async () => {
@@ -125,7 +136,7 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: "gpt-4o",
-      streaming: true,
+      events: { streaming: true },
     }));
   });
 
@@ -138,9 +149,35 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      tools: [tool],
+      events: { streaming: true },
+      tools: { definitions: [tool] },
     }));
+  });
+
+  it.each(["create", "resume"])("%s session routes SDK permission approval and denial inline", async (operation) => {
+    const service = new CopilotService(
+      createMockApp(),
+      createSettings({ defaultVaultToolPermissions: false }),
+      createMockLogger(),
+    );
+    await service.initialize();
+    if (operation === "create") await service.createSession();
+    else await service.resumeSession("resume-me");
+    const options = operation === "create"
+      ? mockClient.createSession.mock.calls[0][0]
+      : mockClient.resumeSession.mock.calls[0][1];
+    for (const result of [{ kind: "approved" }, { kind: "denied-interactively-by-user" }] as const) {
+      const decision = options.permissions.onRequest({
+        kind: "custom-tool",
+        toolName: "synthetic_permission_probe",
+        toolDescription: "Synthetic fixture",
+      });
+      const pending = useChatStore.getState().pendingPermissions.at(-1);
+      expect(pending?.kind).toBe("custom-tool");
+      expect(pending?.details.toolName).toBe("synthetic_permission_probe");
+      pending?.resolve(result);
+      await expect(decision).resolves.toEqual(result);
+    }
   });
 
   it("createSession() with MCP servers builds config and skips disabled servers", async () => {
@@ -176,8 +213,8 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      mcpServers: {
+      events: { streaming: true },
+      mcp: { servers: {
         docs: {
           type: "http",
           url: "https://example.com/mcp",
@@ -191,7 +228,7 @@ describe("CopilotService", () => {
           env: { TOKEN: "secret" },
           tools: ["*"],
         },
-      },
+      } },
     }));
   });
 
@@ -224,15 +261,15 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      customAgents: [
+      events: { streaming: true },
+      agents: { definitions: [
         {
           name: "planner",
           displayName: "Planner",
           description: "Plans work",
           prompt: "Plan tasks",
         },
-      ],
+      ] },
     }));
   });
 
@@ -244,7 +281,7 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
+      events: { streaming: true },
       systemMessage: expect.objectContaining({
         mode: "append",
         content: expect.stringContaining("Be helpful"),
@@ -268,6 +305,9 @@ describe("CopilotService", () => {
     await service.createSession();
 
     expect(mockDiscover).not.toHaveBeenCalled();
+    expect(mockClient.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ enableConfigDiscovery: false }),
+    );
   });
 
   it("createSession() merges discovered MCP servers without overriding configured ones", async () => {
@@ -308,8 +348,8 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      mcpServers: {
+      events: { streaming: true },
+      mcp: { servers: {
         docs: {
           type: "http",
           url: "https://settings.example.com",
@@ -327,7 +367,7 @@ describe("CopilotService", () => {
           headers: { CONTEXT7_API_KEY: "secret" },
           tools: ["query-docs", "resolve-library-id"],
         },
-      },
+      } },
     }));
   });
 
@@ -348,7 +388,7 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
+      events: { streaming: true },
       systemMessage: expect.objectContaining({
         mode: "append",
         content: expect.stringContaining("Repo instructions\n\nUser instructions"),
@@ -373,8 +413,8 @@ describe("CopilotService", () => {
 
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      skillDirectories: ["vault/skills", ".github/skills", ".copilot/skills"],
+      events: { streaming: true },
+      skills: { directories: ["vault/skills", ".github/skills", ".copilot/skills"] },
     }));
   });
 
@@ -388,7 +428,7 @@ describe("CopilotService", () => {
     await service.createSession();
     await service.createSession();
 
-    expect(firstSession.destroy).toHaveBeenCalledTimes(1);
+    expect(firstSession.disconnect).toHaveBeenCalledTimes(1);
     expect(service.getSessionId()).toBe("session-2");
   });
 
@@ -487,11 +527,11 @@ describe("CopilotService", () => {
     await service.switchMode(ChatMode.Agent, [tool]);
 
     expect(service.getMode()).toBe(ChatMode.Agent);
-    expect(firstSession.destroy).toHaveBeenCalledTimes(1);
+    expect(firstSession.disconnect).toHaveBeenCalledTimes(1);
     expect(mockClient.createSession).toHaveBeenNthCalledWith(2, expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      tools: [tool],
+      events: { streaming: true },
+      tools: { definitions: [tool] },
     }));
   });
 
@@ -601,8 +641,9 @@ describe("CopilotService", () => {
     expect(mockClient.resumeSession).toHaveBeenCalledTimes(1);
     const [sessionId, options] = mockClient.resumeSession.mock.calls[0];
     expect(sessionId).toBe("resume-me");
-    expect(options.tools).toEqual([tool]);
-    expect(options.onPermissionRequest).toEqual(expect.any(Function));
+    expect(options.tools).toEqual({ definitions: [tool] });
+    expect(options.events).toEqual({ streaming: true });
+    expect(options.permissions.onRequest).toEqual(expect.any(Function));
   });
 
   it("listSessions() returns the client session list", async () => {
@@ -627,13 +668,13 @@ describe("CopilotService", () => {
   it("isConnected() returns true when connected and false when not", async () => {
     const service = new CopilotService(createMockApp(), createSettings(), createMockLogger());
 
-    expect(service.isConnected()).toBe(false);
+    expect(await service.isConnected()).toBe(false);
 
     await service.initialize();
-    expect(service.isConnected()).toBe(true);
+    expect(await service.isConnected()).toBe(true);
 
-    mockClient.getState.mockReturnValue("disconnected");
-    expect(service.isConnected()).toBe(false);
+    mockClient.ping.mockRejectedValueOnce(new Error("Connection closed"));
+    expect(await service.isConnected()).toBe(false);
   });
 
   it("updateSettings() updates the internal settings reference", async () => {
@@ -652,10 +693,9 @@ describe("CopilotService", () => {
     expect((service as any).settings).toBe(updatedSettings);
     expect(mockClient.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: DEFAULT_MODEL,
-      streaming: true,
-      skillDirectories: ["skills"],
-      disabledSkills: ["old-skill"],
-      excludedTools: ["terminal"],
+      events: { streaming: true },
+      skills: { directories: ["skills"], disabledSkills: ["old-skill"] },
+      tools: { excludedTools: ["terminal"] },
       systemMessage: expect.objectContaining({
         mode: "append",
         content: expect.stringContaining("Updated system message"),
@@ -671,7 +711,7 @@ describe("CopilotService", () => {
     await service.createSession();
     await service.destroy();
 
-    expect(mockSession.destroy).toHaveBeenCalledTimes(1);
+    expect(mockSession.disconnect).toHaveBeenCalledTimes(1);
     expect(mockClient.stop).toHaveBeenCalledTimes(1);
     expect((service as any).session).toBeNull();
     expect((service as any).client).toBeNull();
@@ -679,7 +719,7 @@ describe("CopilotService", () => {
   });
 
   it("destroy() ignores cleanup errors", async () => {
-    mockSession.destroy.mockRejectedValueOnce(new Error("session cleanup failed"));
+    mockSession.disconnect.mockRejectedValueOnce(new Error("session cleanup failed"));
     mockClient.stop.mockRejectedValueOnce(new Error("client cleanup failed"));
     const service = new CopilotService(createMockApp(), createSettings(), createMockLogger());
     service.onEvent(vi.fn());
@@ -860,7 +900,7 @@ describe("CopilotService", () => {
       send: vi.fn().mockResolvedValue(undefined),
       sendAndWait: vi.fn().mockResolvedValue({ data: { content: "" } }),
       abort: vi.fn().mockResolvedValue(undefined),
-      destroy: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
       getMessages: vi.fn().mockResolvedValue([]),
     });
 
@@ -875,7 +915,7 @@ describe("CopilotService", () => {
       await service.createSession({ mode: ChatMode.Agent, tools: [tool] });
 
       expect(mockClient.createSession).toHaveBeenCalledWith(
-        expect.objectContaining({ tools: [tool] }),
+        expect.objectContaining({ tools: { definitions: [tool] } }),
       );
       expect(modeSet).toHaveBeenCalledWith({ mode: "interactive" });
       expect(service.getMode()).toBe(ChatMode.Agent);
